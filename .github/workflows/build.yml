@@ -1,0 +1,450 @@
+name: build-apk
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: generate project
+        run: |
+          mkdir -p app/src/main/java/com/nile/aimcam
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AimCam"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.nile.aimcam"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.nile.aimcam"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "1.1"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = true
+                      isShrinkResources = true
+                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-ktx:1.9.0")
+              implementation("androidx.camera:camera-core:1.3.4")
+              implementation("androidx.camera:camera-camera2:1.3.4")
+              implementation("androidx.camera:camera-lifecycle:1.3.4")
+              implementation("com.google.mediapipe:tasks-vision:0.10.21")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="AimCam"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/nile/aimcam/MainActivity.kt <<'EOF'
+          package com.nile.aimcam
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.ColorMatrix
+          import android.graphics.ColorMatrixColorFilter
+          import android.graphics.Matrix
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CaptureRequest
+          import android.os.Bundle
+          import android.util.Range
+          import android.util.Size
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.TextView
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.camera2.interop.Camera2CameraControl
+          import androidx.camera.camera2.interop.Camera2CameraInfo
+          import androidx.camera.camera2.interop.CaptureRequestOptions
+          import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+          import androidx.camera.core.Camera
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.core.resolutionselector.AspectRatioStrategy
+          import androidx.camera.core.resolutionselector.ResolutionSelector
+          import androidx.camera.core.resolutionselector.ResolutionStrategy
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.core.content.ContextCompat
+          import com.google.mediapipe.framework.image.BitmapImageBuilder
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.vision.core.RunningMode
+          import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
+          import java.io.File
+          import java.net.URL
+          import java.nio.ByteBuffer
+          import java.util.concurrent.Executors
+          import kotlin.math.max
+          import kotlin.math.min
+
+          private const val MODEL_URL =
+              "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
+
+          data class Target(val rect: RectF, val score: Float)
+
+          class OverlayView(ctx: Context) : View(ctx) {
+              @Volatile var frame: Bitmap? = null
+              @Volatile var targets: List<Target> = emptyList()
+
+              private val d = resources.displayMetrics.density
+              private val green = Color.rgb(0, 255, 90)
+
+              private val framePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+              private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = green
+                  style = Paint.Style.STROKE
+                  strokeWidth = 3.5f * d
+                  strokeCap = Paint.Cap.ROUND
+                  setShadowLayer(10f * d, 0f, 0f, green)
+              }
+              private val fillPaint = Paint().apply {
+                  color = green
+                  alpha = 55
+                  style = Paint.Style.FILL
+              }
+              private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = green
+                  style = Paint.Style.FILL
+              }
+              private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = green
+                  alpha = 140
+                  strokeWidth = 1.5f * d
+              }
+              private val crossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE
+                  alpha = 190
+                  strokeWidth = 1.5f * d
+              }
+              private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = green
+                  textSize = 13f * d
+                  isFakeBoldText = true
+                  setShadowLayer(4f * d, 0f, 0f, Color.BLACK)
+              }
+
+              private fun corners(c: Canvas, r: RectF) {
+                  val l = max(16f * d, min(r.width(), r.height()) * 0.25f)
+                  c.drawLines(
+                      floatArrayOf(
+                          r.left, r.top, r.left + l, r.top,
+                          r.left, r.top, r.left, r.top + l,
+                          r.right, r.top, r.right - l, r.top,
+                          r.right, r.top, r.right, r.top + l,
+                          r.left, r.bottom, r.left + l, r.bottom,
+                          r.left, r.bottom, r.left, r.bottom - l,
+                          r.right, r.bottom, r.right - l, r.bottom,
+                          r.right, r.bottom, r.right, r.bottom - l
+                      ),
+                      boxPaint
+                  )
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val bmp = frame ?: return
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val iw = bmp.width.toFloat()
+                  val ih = bmp.height.toFloat()
+                  val s = max(w / iw, h / ih)
+                  val ox = (w - iw * s) / 2f
+                  val oy = (h - ih * s) / 2f
+                  val cx = w / 2f
+                  val cy = h / 2f
+
+                  c.drawBitmap(bmp, null, RectF(ox, oy, ox + iw * s, oy + ih * s), framePaint)
+                  c.drawLine(cx - 14f * d, cy, cx + 14f * d, cy, crossPaint)
+                  c.drawLine(cx, cy - 14f * d, cx, cy + 14f * d, crossPaint)
+
+                  for (t in targets) {
+                      val r = RectF(t.rect.left * s + ox, t.rect.top * s + oy, t.rect.right * s + ox, t.rect.bottom * s + oy)
+                      c.drawRect(r, fillPaint)
+                      corners(c, r)
+                      c.drawLine(cx, cy, r.centerX(), r.centerY(), linePaint)
+                      c.drawCircle(r.centerX(), r.centerY(), 5f * d, dotPaint)
+                      c.drawText("ЦЕЛЬ ${(t.score * 100).toInt()}%", r.left, r.top - 8f * d, textPaint)
+                  }
+              }
+          }
+
+          class MainActivity : ComponentActivity() {
+              private lateinit var overlay: OverlayView
+              private lateinit var status: TextView
+              private val executor = Executors.newSingleThreadExecutor()
+              private val gainPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+              private val gainMatrix = ColorMatrix()
+              private val samplePixels = IntArray(32 * 24)
+              @Volatile private var detector: ObjectDetector? = null
+              private var gain = 1f
+              private var frames = 0
+              private var fps = 0
+              private var fpsStart = System.nanoTime()
+
+              private val permission =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                      if (ok) boot() else finish()
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  overlay = OverlayView(this)
+                  status = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 12f
+                      setPadding(32, 72, 32, 0)
+                      setShadowLayer(4f, 0f, 0f, Color.BLACK)
+                      gravity = Gravity.TOP or Gravity.START
+                  }
+
+                  val root = FrameLayout(this)
+                  root.setBackgroundColor(Color.BLACK)
+                  root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+                  root.addView(status, FrameLayout.LayoutParams(-2, -2))
+                  setContentView(root)
+
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                      PackageManager.PERMISSION_GRANTED
+                  ) boot() else permission.launch(Manifest.permission.CAMERA)
+              }
+
+              private fun boot() {
+                  status.text = "Загрузка модели…"
+                  Thread {
+                      try {
+                          val bytes = ensureModel().readBytes()
+                          val buf = ByteBuffer.allocateDirect(bytes.size).put(bytes)
+                          buf.rewind()
+                          val options = ObjectDetector.ObjectDetectorOptions.builder()
+                              .setBaseOptions(BaseOptions.builder().setModelAssetBuffer(buf).build())
+                              .setRunningMode(RunningMode.IMAGE)
+                              .setScoreThreshold(0.3f)
+                              .setMaxResults(10)
+                              .setCategoryAllowlist(listOf("person"))
+                              .build()
+                          detector = ObjectDetector.createFromOptions(this, options)
+                          runOnUiThread { startCamera() }
+                      } catch (e: Exception) {
+                          runOnUiThread { status.text = "Ошибка: ${e.message}" }
+                      }
+                  }.start()
+              }
+
+              private fun ensureModel(): File {
+                  val f = File(filesDir, "det.tflite")
+                  if (f.exists() && f.length() > 1_000_000) return f
+                  val tmp = File(filesDir, "det.tmp")
+                  URL(MODEL_URL).openStream().use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
+                  tmp.renameTo(f)
+                  return f
+              }
+
+              @OptIn(ExperimentalCamera2Interop::class)
+              private fun tuneForDark(camera: Camera) {
+                  val state = camera.cameraInfo.exposureState
+                  if (state.isExposureCompensationSupported) {
+                      camera.cameraControl.setExposureCompensationIndex(state.exposureCompensationRange.upper)
+                  }
+                  val ranges = Camera2CameraInfo.from(camera.cameraInfo)
+                      .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                  val slow = ranges
+                      ?.filter { it.upper >= 15 }
+                      ?.minWithOrNull(compareBy<Range<Int>> { it.lower }.thenByDescending { it.upper })
+                  if (slow != null) {
+                      Camera2CameraControl.from(camera.cameraControl).setCaptureRequestOptions(
+                          CaptureRequestOptions.Builder()
+                              .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, slow)
+                              .build()
+                      )
+                  }
+              }
+
+              private fun startCamera() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      val provider = future.get()
+                      val selector = ResolutionSelector.Builder()
+                          .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                          .setResolutionStrategy(
+                              ResolutionStrategy(Size(960, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                          )
+                          .build()
+                      val analysis = ImageAnalysis.Builder()
+                          .setResolutionSelector(selector)
+                          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                          .build()
+                          .also { it.setAnalyzer(executor, ::analyze) }
+
+                      provider.unbindAll()
+                      val camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                      tuneForDark(camera)
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun updateGain(src: Bitmap) {
+                  val small = Bitmap.createScaledBitmap(src, 32, 24, true)
+                  small.getPixels(samplePixels, 0, 32, 0, 0, 32, 24)
+                  small.recycle()
+                  var sum = 0L
+                  for (p in samplePixels) {
+                      sum += (Color.red(p) * 3 + Color.green(p) * 6 + Color.blue(p)) / 10
+                  }
+                  val mean = max(1f, sum / samplePixels.size.toFloat())
+                  val target = (110f / mean).coerceIn(1f, 10f)
+                  gain = gain * 0.7f + target * 0.3f
+              }
+
+              private fun lift(src: Bitmap, rot: Int): Bitmap {
+                  updateGain(src)
+                  val w = src.width
+                  val h = src.height
+                  val swap = rot % 180 != 0
+                  val out = Bitmap.createBitmap(if (swap) h else w, if (swap) w else h, Bitmap.Config.ARGB_8888)
+                  val m = Matrix().apply {
+                      postRotate(rot.toFloat())
+                      when (rot) {
+                          90 -> postTranslate(h.toFloat(), 0f)
+                          180 -> postTranslate(w.toFloat(), h.toFloat())
+                          270 -> postTranslate(0f, w.toFloat())
+                      }
+                  }
+                  gainMatrix.setScale(gain, gain, gain, 1f)
+                  gainPaint.colorFilter = ColorMatrixColorFilter(gainMatrix)
+                  Canvas(out).drawBitmap(src, m, gainPaint)
+                  return out
+              }
+
+              private fun analyze(proxy: ImageProxy) {
+                  try {
+                      val det = detector ?: return
+                      val bmp = lift(proxy.toBitmap(), proxy.imageInfo.rotationDegrees)
+                      val result = det.detect(BitmapImageBuilder(bmp).build())
+                      val found = result.detections().map { Target(RectF(it.boundingBox()), it.categories()[0].score()) }
+
+                      overlay.frame = bmp
+                      overlay.targets = found
+                      overlay.postInvalidate()
+
+                      frames++
+                      val now = System.nanoTime()
+                      if (now - fpsStart >= 1_000_000_000L) {
+                          fps = frames
+                          frames = 0
+                          fpsStart = now
+                      }
+                      runOnUiThread { status.text = "FPS $fps   людей: ${found.size}   усиление ×${"%.1f".format(gain)}" }
+                  } finally {
+                      proxy.close()
+                  }
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  executor.shutdown()
+                  detector?.close()
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon
+      - name: publish apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete v1 --yes --cleanup-tag || true
+          gh release create v1 app/build/outputs/apk/debug/app-debug.apk --title AimCam --notes apk --target ${{ github.sha }}
